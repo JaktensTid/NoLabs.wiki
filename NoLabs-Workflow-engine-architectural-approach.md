@@ -1,68 +1,141 @@
-- 20 Aug, 2024
-- Authors: Timur Ishmuratov and Igor Bruev
+#### **Platform overview**
+NoLabs is an open-source platform designed for collaborative bioinformatics research and AI model inference. A key feature of NoLabs is its workflow engine, which allows the creation and orchestration of Python components into directed acyclic graphs (DAGs). These components can run parallel tasks on distributed clusters, such as Kubernetes (k8s), utilizing containerized environments.
 
-# Summary
+### **Workflow engine RFC**
 
-This document describes NoLabs workflow engine architectural approaches.
-NoLabs is an open source bioinformatics research platform with possibility of AI models inference. 
+---
 
-# Basic example
+### **Workflow Engine Features**
+- **Component Management**:
+  - **Python Components**: Create and manage components that can be linked to define execution order and input/output mappings.
+  - **DAG Formation**: Combine components into a directed acyclic graph (DAG) to define execution workflows.
 
-If the proposal involves a new or changed API, include a basic code example.
-Omit this section if it's not applicable.
+- **Task Management**:
+  - **Parallel Task Execution**: Components can generate multiple tasks, each running in parallel on separate machines (e.g., Docker containers) within a distributed cluster.
+  - **Task Environment**: Each task can run in a distinct environment, potentially including CUDA, AI models, etc.
 
-# Motivation
+- **Example Workflow**:
+  - **Proteins List and Ligands List Components**: These data-source components execute first and do not contain any tasks.
+  - **Esmfold Light Component**: Receives `.fasta` files from the Proteins List component and generates `N` folding tasks (`N = number of files`).
+  - **DiffDock Component**: Receives output from the Ligands List and Esmfold Light components, generating `K` tasks (`K = number of protein files * number of ligand files`) to perform molecule-protein binding.
 
-Why are we doing this? What use cases does it support? What is the expected
-outcome?
+![](https://github.com/BasedLabs/NoLabs/blob/master/media/Workflow_UI_demo.png?raw=true)
 
-Please focus on explaining the motivation so that if this RFC is not accepted,
-the motivation could be used to develop alternative solutions. In other words,
-enumerate the constraints you are trying to solve without coupling them too
-closely to the solution you have in mind.
+---
 
-# Detailed design
+### **Requirements**
 
-This is the bulk of the RFC. Explain the design in enough detail for somebody
-familiar with React to understand, and for somebody familiar with the
-implementation to implement. This should get into specifics and corner-cases,
-and include examples of how the feature is used. Any new terminology should be
-defined here.
+#### **Functional Requirements**
+1. **Input/Output Mapping**:
+   - Map component inputs and outputs (already implemented in the workflow engine).
+   - Validate inputs and outputs to ensure correct execution (implemented in the workflow engine).
 
-# Drawbacks
+2. **Task Parallelization**:
+   - Tasks should be parallelized across multiple machines in a cluster (1 task per machine).
+   - Tasks can run in containers with specific environments, including CUDA, AI models, etc.
+   - Specific tasks should be executed only in containers of a designated type.
 
-Why should we *not* do this? Please consider:
+3. **Task Execution and Monitoring**:
+   - **Logging**: Collect logs from components and tasks.
+   - **Error Handling**: Stop further execution in the DAG if a previous task fails.
+   - **Task Monitoring**: Monitor the status of tasks, with capabilities to stop or start individual tasks.
+   - **Timeout Management**: Implement execution timeouts for components.
 
-- implementation cost, both in term of code size and complexity
-- whether the proposed feature can be implemented in user space
-- the impact on teaching people React
-- integration of this feature with other existing and planned features
-- cost of migrating existing React applications (is it a breaking change?)
+4. **Task Execution Types**:
+   - Support different task types running in containers of different types (e.g., one container might lack certain dependencies).
 
-There are tradeoffs to choosing any path. Attempt to identify them here.
+5. **Inter-Component Communication**:
+   - Use MongoDB for communication between components and tasks, providing a flexible way to pass large datasets.
 
-# Alternatives
+#### **Non-Functional Requirements**
+- **Scalability**: Support for running tasks in a distributed, scalable cluster environment.
+- **Flexibility**: Ability to manage and customize workflows and environments dynamically.
+- **Reliability**: Ensure task execution with robust error handling and monitoring capabilities.
+- **Community and Support**: Leverage a large community with open-source licensing.
 
-What other designs have been considered? What is the impact of not doing this?
+---
 
-# Adoption strategy
+### **Suggested Approach**
 
-If we implement this proposal, how will existing React developers adopt it? Is
-this a breaking change? Can we write a codemod? Should we coordinate with
-other projects or libraries?
+#### **Execution Framework**
+- **Apache Airflow**:
+  - **Pros**:
+    - Large community support.
+    - Open-source license.
+    - Flexibility in managing workflows and tasks.
+  - **Cons**:
+    - Complexity in setup and configuration.
+    - Limited support for Dynamic DAGs.
 
-# How we teach this
+#### **Custom Workflow Engine**
+- **Purpose**: Acts as a facade for Airflow operators, validating mappings and ensuring input/output correctness.
+- **Task Modules**:
+  - **Structure**:
+    - Each task is encapsulated in a separate module.
+    - The module includes:
+      - `pyproject.toml`
+      - `Dockerfile` for creating the task environment (including Apache Airflow Celery worker).
+      - Python code that extends `ExecuteJobOperator` from the main project.
+  - **Execution**:
+    - The task module's code is executed in a separate container, isolated from the main project.
 
-What names and terminology work best for these concepts and why? How is this
-idea best presented? As a continuation of existing React patterns?
+- **Pros**:
+  - Clear separation of responsibilities and environments.
+- **Cons**:
+  - Requires managing multiple subprojects with separate Docker containers.
+  - Import complexities due to the need to avoid non-existent modules in the root project.
 
-Would the acceptance of this proposal mean the React documentation must be
-re-organized or altered? Does it change how React is taught to new developers
-at any level?
+#### **Component Classes**
+Each component consists of three operators. Component operators must inherit these three classes and override ```async def execute_async``` function that contains code.
 
-How should this feature be taught to existing React developers?
+- **ExecuteJobOperator**:
+  - Contains code that will be executed in separate container.
+  - Example code showing how to define a task operator that inherits from `ExecuteJobOperator` and overrides `execute_async`.
+```
+from typing import Any
+from airflow.utils.context import Context
+from nolabs.application.workflow import ExecuteJobOperator
 
-# Unresolved questions
+class RunEsmFoldLightOperator(ExecuteJobOperator):
+   async def execute_async(self, context: Context) -> Any:
+       import requests
+       from nolabs.job_services.esmfold_light.container.api_models import PredictFoldingJobRequest, PredictFoldingJobResponse
 
-Optional, but suggested for first drafts. What parts of the design are still
-TBD?
+
+       input = PredictFoldingJobRequest(**self.get_input())
+
+
+       url = "https://api.esmatlas.com/foldSequence/v1/pdb/"
+       response = requests.post(url, data=input.protein_sequence, verify=False)
+
+
+       self.set_output(PredictFoldingJobResponse(pdb_content=response.text))
+```
+
+  - Imports must be done within functions to avoid issues with non-existent modules in the main project.
+
+- **SetupOperator and OutputOperator**:
+  - **SetupOperator**: Initializes tasks and returns an array of task identifiers. It runs in the main application container.
+  - **OutputOperator**: Gathers and reduces task results, setting component output parameters. It also runs in the main application container.
+  - **Execution Context**: Code in `ExecuteJobOperator` runs in separate containers with AI models.
+
+---
+
+### **Inter-Component Communication**
+- **Communicator Class**:
+  - Represents a MongoDB document.
+  - Stores input and output data for tasks.
+- **Pros**:
+  - Greater flexibility in managing communication between operators.
+  - Ability to pass large datasets efficiently.
+- **Cons**:
+  - Potential for "hanging" data in case of operator failures.
+  - Requires a MongoDB instance.
+
+---
+
+### **Module Structure**
+- A visual representation of the module structure can be found at the following link: [Excalidraw Module Structure](https://excalidraw.com/#json=yG0EBd59KYdHQCuJhK2DT,BGpVhqeWRJ5izkpmlkhtOA).
+
+---
+
